@@ -31,9 +31,20 @@ window._lastRosterAPIResponse = null;
 /* ==============================================================
  * AIKA-APURIT
  * ============================================================== */
+// KORJAUS: Skyplan palauttaa osan ajoista ilman aikavyöhykettä
+// ("2026-11-22T08:11:00"). Ne ovat UTC-aikoja, mutta new Date() tulkitsee
+// ne laitteen paikallisajaksi → ajat ja duplikaattitunnistus heittivät
+// tunteja. Lisätään puuttuva "Z".
+const isoAsUtc = (iso) => {
+  if (typeof iso !== 'string') return iso;
+  const s = iso.trim();
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s) ? s + 'Z' : s;
+};
+window.isoAsUtc = isoAsUtc;
+
 const hhmmFromIso = (iso) => {
   if (!iso) return '';
-  const d = new Date(iso);
+  const d = new Date(isoAsUtc(iso));
   if (isNaN(d)) return '';
   return `${String(d.getUTCHours()).padStart(2,'0')}:${String(d.getUTCMinutes()).padStart(2,'0')}`;
 };
@@ -41,7 +52,7 @@ window.hhmmFromIso = hhmmFromIso;
 
 const yyyymmddFromIso = (iso) => {
   if (!iso) return '';
-  const d = new Date(iso);
+  const d = new Date(isoAsUtc(iso));
   if (isNaN(d)) return '';
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${String(d.getUTCDate()).padStart(2,'0')}`;
 };
@@ -985,10 +996,10 @@ async function fetchJourneyLog(flightId, token) {
   const result = {
     flightId:     _deepPick(data, ['FlightID', 'FlightId', 'flightId']) || flightId,
     flightNumber: _deepPick(data, ['FlightNumber', 'flightNumber']) || '',
-    atd:          _deepPick(data, ['ATD', 'Atd', 'atd']),
-    ata:          _deepPick(data, ['ATA', 'Ata', 'ata']),
-    takeoff:      _deepPick(data, ['TakeOff', 'Takeoff', 'takeoff', 'Take_Off']),
-    touchdown:    _deepPick(data, ['TouchDown', 'Touchdown', 'touchdown', 'Touch_Down']),
+    atd:          isoAsUtc(_deepPick(data, ['ATD', 'Atd', 'atd'])),
+    ata:          isoAsUtc(_deepPick(data, ['ATA', 'Ata', 'ata'])),
+    takeoff:      isoAsUtc(_deepPick(data, ['TakeOff', 'Takeoff', 'takeoff', 'Take_Off'])),
+    touchdown:    isoAsUtc(_deepPick(data, ['TouchDown', 'Touchdown', 'touchdown', 'Touch_Down'])),
     blockTime:    _deepPick(data, ['BlockTime', 'blockTime', 'Block_Time']),
     flightTime:   _deepPick(data, ['FlightTime', 'flightTime', 'Flight_Time']),
     crewDuty,

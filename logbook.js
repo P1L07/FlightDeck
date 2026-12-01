@@ -47,6 +47,14 @@ const AUTOIMPORT_ATTEMPTS_KEY = 'easa_logbook_import_attempts_v1';
 const OWN_STAFFID_VERIFIED_KEY = 'easa_logbook_own_staffid_verified';
 const AUTOIMPORT_BATCH_SIZE = 8;
 
+/* Skyplanin aikavyöhykkeettömät ISO-ajat ovat UTC:tä (ks. app.js isoAsUtc) */
+function _utcIso(iso) {
+  if (typeof window !== 'undefined' && typeof window.isoAsUtc === 'function') return window.isoAsUtc(iso);
+  if (typeof iso !== 'string') return iso;
+  const s = iso.trim();
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s) ? s + 'Z' : s;
+}
+
 /* ==============================================================
  * pdf-lib module-level reference
  * ============================================================== */
@@ -516,7 +524,7 @@ function calculateNightTime(takeoffIso, touchdownIso, depIcao, arrIcao, opts = {
   const arr = _icaoCoords(arrIcao);
   if (!dep || !arr) return { ...fallback, missingCoords: true };
 
-  const ms = (iso) => { const t = iso ? new Date(iso).getTime() : NaN; return isFinite(t) ? t : null; };
+  const ms = (iso) => { const t = iso ? new Date(_utcIso(iso)).getTime() : NaN; return isFinite(t) ? t : null; };
   let tko = ms(takeoffIso), tdn = ms(touchdownIso);
   let ob0 = ms(opts.offBlockIso), ob1 = ms(opts.onBlockIso);
 
@@ -647,6 +655,54 @@ window.computeTotals = computeTotals;
  *   - Pilot function PIC/FO
  *   - SPIC-tuki
  * ============================================================== */
+/* --- PIC-valinta miehistölistasta ---
+ * 1) jos minä olen kapteeni → minä
+ * 2) Skyplanin päällikkökenttä (jos API sellaisen palauttaa)
+ * 3) ainoa kapteeni
+ * 4) useita kapteeneja → ensimmäinen, mutta ambiguous=true
+ */
+const _PIC_COMMANDER_KEYS = [
+  'CommanderStaffID', 'CommanderStaffId', 'CommanderID', 'CommanderId',
+  'PICStaffID', 'PicStaffID', 'PicStaffId', 'PICStaffId',
+  'PilotInCommandStaffID', 'PilotInCommandID', 'CaptainStaffID', 'CaptainStaffId'
+];
+function _commanderStaffIdFromRaw(raw) {
+  if (!raw || typeof raw !== 'object' || typeof _deepPick !== 'function') return null;
+  const v = _deepPick(raw, _PIC_COMMANDER_KEYS);
+  return v != null && String(v) !== '0' && String(v) !== '' ? String(v) : null;
+}
+window._commanderStaffIdFromRaw = _commanderStaffIdFromRaw;
+
+function _isCaptainPos(p) {
+  return ['CP','CAPT','PIC','P1'].includes(String(p || '').toUpperCase());
+}
+
+function _pickPicFromCrew(crewDuty, me, raw) {
+  const captains = (crewDuty || []).filter(c => _isCaptainPos(c.position));
+  if (me && _isCaptainPos(me.position)) return { pic: me, captains, ambiguous: false };
+  const cmdId = _commanderStaffIdFromRaw(raw);
+  if (cmdId) {
+    const c = (crewDuty || []).find(x => String(x.staffId) === cmdId);
+    if (c) return { pic: c, captains, ambiguous: false };
+  }
+  if (captains.length > 1) {
+    try {
+      console.info('[PIC] Useita kapteeneja, PIC epävarma:',
+        captains.map(c => `${c.firstName} ${c.lastName} (${c.position})`).join(', '),
+        '| journey-login avaimet:', raw ? Object.keys(raw) : []);
+    } catch (e) {}
+  }
+  return { pic: captains[0] || null, captains, ambiguous: captains.length > 1 };
+}
+window._pickPicFromCrew = _pickPicFromCrew;
+
+/* Nimiavain: järjestyksestä riippumaton ("ALEXEY JUMAGALIYEV" = "JUMAGALIYEV ALEXEY") */
+function _picNameKey(name) {
+  return String(name || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Z\u0400-\u04FF ]+/g, ' ').split(/\s+/).filter(Boolean).sort().join(' ');
+}
+window._picNameKey = _picNameKey;
+
 function mapJourneyLogToEntry(journeyLog, flightMeta, ownStaffId) {
   const entry = createLogbookEntry();
   const L = journeyLog;
@@ -674,9 +730,11 @@ function mapJourneyLogToEntry(journeyLog, flightMeta, ownStaffId) {
   const me = ownStaffId
     ? L.crewDuty.find(c => String(c.staffId) === String(ownStaffId))
     : null;
-  const pic = (me && ['CP','CAPT','PIC','P1'].includes(String(me.position).toUpperCase()))
-    ? me
-    : pilots.find(c => ['CP','CAPT','PIC','P1'].includes(String(c.position).toUpperCase()));
+  // KORJAUS: useampi kapteeni miehistössä (koulutus, tarkastus, relief) →
+  // ensimmäinen CP ei ole välttämättä PIC. Käytetään Skyplanin päällikkö-
+  // kenttää jos sellainen on; muuten merkitään epävarmaksi (AIMS-tuonti korjaa).
+  const pick = _pickPicFromCrew(L.crewDuty || [], me, L.raw);
+  const pic = pick.pic;
 
   entry.picName = pic
     ? `${pic.firstName} ${pic.lastName}`.trim()
@@ -744,7 +802,9 @@ entry.skyplan = {
   })),
   flightNumber: L.flightNumber || meta.flightNumber || '',
   importedAt: new Date().toISOString(),
-  atd: L.atd, ata: L.ata, takeoff: L.takeoff, touchdown: L.touchdown,
+  picAmbiguous: pick.ambiguous || undefined,
+  picCandidates: pick.ambiguous ? pick.captains.map(c => `${c.firstName || ''} ${c.lastName || ''}`.trim()) : undefined,
+  atd: _utcIso(L.atd), ata: _utcIso(L.ata), takeoff: _utcIso(L.takeoff), touchdown: _utcIso(L.touchdown),
   blockTime: L.blockTime, flightTime: L.flightTime,
   takeoffPending,
   landingPending,
@@ -3124,6 +3184,8 @@ function showExportDialog() {
         ${sectionTitle('Korjaukset')}
         ${item('night-recalc', '🌙', 'Laske yöajat uudelleen',
           'Allekirjoittamattomat lennot. Näyttää muutokset ennen tallennusta.')}
+        ${item('dedupe', '🧹', 'Siivoa duplikaatit',
+          'Sama lento useaan kertaan (esim. AIMS + Skyplan). Näyttää listan ennen poistoa.')}
 
         ${sectionTitle('Vienti')}
         ${item('csv',  '📊', 'CSV (Excel / Numbers)',
@@ -3168,6 +3230,7 @@ function showExportDialog() {
         switch (action) {
           case 'sign-all':   await signAllFlightsForPilot();             break;
           case 'night-recalc': await recalculateNightTimes({ apply: false, verbose: false }); break;
+          case 'dedupe':     await cleanupLogbookDuplicates();           break;
           case 'csv':        await exportLogbookCSV();                   break;
           case 'json':       await exportLogbookJSON();                  break;
           case 'pdf':        await saveLogbookPDF(window._lbEntries || []); break;
@@ -3711,14 +3774,30 @@ window._parseAimsLogbookCSV = _parseAimsLogbookCSV;
  * ============================================================== */
 function _entryDepMs(e) {
   const iso = e.skyplan?.atd || e.skyplan?.takeoff;
-  if (iso) { const t = new Date(iso).getTime(); if (isFinite(t)) return t; }
+  // KORJAUS: aikavyöhykkeetön ISO luettiin laitteen paikallisaikana →
+  // ±45 min ehto ei täyttynyt ja sama lento tuotiin uudestaan.
+  if (iso) { const t = new Date(_utcIso(iso)).getTime(); if (isFinite(t)) return t; }
   const d = String(e.date || ''), t = String(e.departure?.time || '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || !/^\d{1,2}:\d{2}$/.test(t)) return null;
   return new Date(`${d}T${t.padStart(5, '0')}:00Z`).getTime();
 }
 
 function _isFstdEntry(e) {
-  return !!e.skyplan?.isFSTD || !!(e.fstd?.totalTime && !e.departure?.place && !e.arrival?.place);
+  if (e.skyplan?.isFSTD) return true;
+  if (!e.fstd?.totalTime) return false;
+  // Vanhoissa sim-kirjauksissa on kenttä (NQZ→NQZ), mutta ei lentoaikaa
+  return (!e.departure?.place && !e.arrival?.place) || !String(e.totalTimeOfFlight || '').trim();
+}
+
+function _fstdStart(e) {
+  return String(e.departure?.time || e.skyplan?.simStart || '').trim();
+}
+
+/* Siivoukseen tiukempi ehto: vain kirjaukset, joissa on aika/kesto molemmissa */
+function _isDuplicatePair(a, b) {
+  if (!_isSameLogbookFlight(a, b)) return false;
+  if (_isFstdEntry(a)) return !!(_fstdStart(a) && _fstdStart(b));
+  return !!(_hhmmToMin(a.totalTimeOfFlight) != null && _hhmmToMin(b.totalTimeOfFlight) != null);
 }
 
 function _hhmmToMin(s) {
@@ -3730,7 +3809,10 @@ function _isSameLogbookFlight(a, b) {
   const fa = _isFstdEntry(a), fb = _isFstdEntry(b);
   if (fa !== fb) return false;
   if (fa) {
-    return a.date === b.date && _hhmmToMin(a.fstd?.totalTime) === _hhmmToMin(b.fstd?.totalTime);
+    if (a.date !== b.date || _hhmmToMin(a.fstd?.totalTime) !== _hhmmToMin(b.fstd?.totalTime)) return false;
+    // Kaksi samanmittaista sessiota samana päivänä on mahdollista → aloitusaika ratkaisee jos tiedossa
+    const sa = _hhmmToMin(_fstdStart(a)), sb = _hhmmToMin(_fstdStart(b));
+    return sa == null || sb == null || Math.abs(sa - sb) <= 45;
   }
   const ta = _entryDepMs(a), tb = _entryDepMs(b);
   if (ta == null || tb == null) {
@@ -3739,13 +3821,284 @@ function _isSameLogbookFlight(a, b) {
       _iataToIcao(a.departure?.place) === _iataToIcao(b.departure?.place) &&
       _iataToIcao(a.arrival?.place) === _iataToIcao(b.arrival?.place);
   }
-  if (Math.abs(ta - tb) > 45 * 60 * 1000) return false;
   const routeOk = _iataToIcao(a.departure?.place) === _iataToIcao(b.departure?.place) &&
                   _iataToIcao(a.arrival?.place) === _iataToIcao(b.arrival?.place);
+  const routesKnown = !!(a.departure?.place && a.arrival?.place && b.departure?.place && b.arrival?.place);
   const ra = String(a.aircraft?.registration || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const rb = String(b.aircraft?.registration || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const regOk = ra && rb && ra === rb;
-  return routeOk || regOk;
+  // Selvästi eri block-aika → eri lento
+  const blA = _hhmmToMin(a.totalTimeOfFlight), blB = _hhmmToMin(b.totalTimeOfFlight);
+  if (blA != null && blB != null && Math.abs(blA - blB) > 15) return false;
+  const diff = Math.abs(ta - tb);
+  // KORJAUS: kun reitit tiedossa, reitin on täsmättävä. Ennen pelkkä sama
+  // rekisteri riitti → peräkkäiset lyhyet legit (EFTP→EFHA, EFHA→EFTP)
+  // tulkittiin samaksi lennoksi ja jälkimmäinen ohitettiin.
+  if (diff <= 45 * 60 * 1000) return routesKnown ? routeOk : (routeOk || regOk);
+
+  // Aikavyöhykesekaannus: vanha kirjaus voi olla tallennettu tasatuntien
+  // verran väärään aikaan. Sama reitti + sama rekisteri + sama block-aika
+  // (±3 min) + ero ≈ tasatunteja (≤ 14 h) → sama lento.
+  // Vain jos toisessa on aikavyöhykkeetön Skyplan-aika (sekaannuksen ainoa lähde).
+  const noTz = (e) => typeof e.skyplan?.atd === 'string' && !/(Z|[+-]\d\d:?\d\d)$/.test(e.skyplan.atd.trim());
+  if (routeOk && regOk && (noTz(a) || noTz(b)) && diff <= 14 * 3600 * 1000) {
+    const offHour = diff % 3600000;
+    const wholeHour = Math.min(offHour, 3600000 - offHour) <= 60 * 1000;
+    const blockOk = blA != null && blB != null && Math.abs(blA - blB) <= 1;
+    if (wholeHour && blockOk) return true;
+  }
+  return false;
+}
+
+/* ==============================================================
+ * AIMS-PÄIVITYS · olemassa olevan kirjauksen korjaus AIMS-tiedoilla
+ * ==============================================================
+ * AIMS on yhtiön virallinen rekisteri → sen "Name PIC" voittaa
+ * Skyplanin arvauksen (useampi kapteeni miehistössä).
+ * Päivitetään vain:
+ *   - PIC-nimi (jos eri henkilö)
+ *   - rekisteri (jos puuttuu)
+ *   - nousut/laskut (jos Skyplan-tieto puuttui → pending)
+ * Allekirjoitettuja (sinetöityjä) kirjauksia ei muuteta.
+ * ============================================================== */
+function _isSignedEntry(e) {
+  return !!(e && (e.hash || e.signedAt));
+}
+window._isSignedEntry = _isSignedEntry;
+
+function _aimsUpdateDiffs(existing, inc) {
+  const diffs = [];
+  if (!existing || !inc || _isFstdEntry(existing) || _isFstdEntry(inc)) return diffs;
+
+  const newPic = String(inc.picName || '').replace(/\s+/g, ' ').trim();
+  if (newPic && _picNameKey(newPic) !== _picNameKey(existing.picName)) {
+    // Säilytetään Skyplanin nimimuoto (ETUNIMI SUKUNIMI), jos kapteeni löytyy miehistöstä
+    const cand = [
+      ...(existing.skyplan?.crewPilots || []).map(c => c.name),
+      ...(existing.skyplan?.picCandidates || [])
+    ].find(n => _picNameKey(n) === _picNameKey(newPic));
+    diffs.push({ field: 'picName', label: 'PIC', old: existing.picName || '', new: cand || newPic });
+  }
+
+  const reg = String(inc.aircraft?.registration || '').trim();
+  if (reg && !String(existing.aircraft?.registration || '').trim()) {
+    diffs.push({ field: 'registration', label: 'Rekisteri', old: '', new: reg });
+  }
+
+  const noTk = !existing.skyplan || existing.skyplan.takeoffPending ||
+    (!existing.skyplan.flightId && !(existing.takeoffs?.day || existing.takeoffs?.night));
+  const noLd = !existing.skyplan || existing.skyplan.landingPending ||
+    (!existing.skyplan.flightId && !(existing.landings?.day || existing.landings?.night));
+  const fmt = (o) => `${o?.day || 0}/${o?.night || 0}`;
+  if (noTk && inc.takeoffs && fmt(inc.takeoffs) !== fmt(existing.takeoffs)) {
+    diffs.push({ field: 'takeoffs', label: 'Nousut (päivä/yö)', old: fmt(existing.takeoffs), new: fmt(inc.takeoffs),
+      value: { day: inc.takeoffs.day || 0, night: inc.takeoffs.night || 0 } });
+  }
+  if (noLd && inc.landings && fmt(inc.landings) !== fmt(existing.landings)) {
+    diffs.push({ field: 'landings', label: 'Laskut (päivä/yö)', old: fmt(existing.landings), new: fmt(inc.landings),
+      value: { day: inc.landings.day || 0, night: inc.landings.night || 0 } });
+  }
+  return diffs;
+}
+window._aimsUpdateDiffs = _aimsUpdateDiffs;
+
+function _applyAimsDiffs(entry, diffs) {
+  if (!entry.skyplan) entry.skyplan = {};
+  diffs.forEach(d => {
+    switch (d.field) {
+      case 'picName':
+        entry.picName = d.new;
+        break;
+      case 'registration':
+        if (!entry.aircraft) entry.aircraft = { make: '', model: '', variant: '', registration: '' };
+        entry.aircraft.registration = d.new;
+        break;
+      case 'takeoffs':
+        entry.takeoffs = { ...d.value };
+        entry.skyplan.takeoffPending = false;
+        break;
+      case 'landings':
+        entry.landings = { ...d.value };
+        entry.skyplan.landingPending = false;
+        break;
+    }
+  });
+  _markPicFromAims(entry);
+}
+
+/* PIC vahvistettu AIMS:sta → Skyplan-synkka ei enää vaihda sitä.
+ * skyplan.picSource ei kuulu hash-kanonisointiin → turvallinen myös sinetöidyille. */
+function _markPicFromAims(entry) {
+  if (!entry.skyplan) entry.skyplan = {};
+  entry.skyplan.picSource = 'aims';
+  entry.skyplan.picAmbiguous = false;
+  entry.skyplan.aimsCheckedAt = new Date().toISOString();
+}
+
+/* Tuontisuunnitelma: jokaiselle tuotavalle riville uusi / ennallaan / päivitys */
+function _planCsvMerge(incoming, existingList, isAims) {
+  const plan = { add: [], same: [], update: [], signedDiff: [], multi: 0 };
+  incoming.forEach(inc => {
+    const matches = existingList.filter(x => _isSameLogbookFlight(inc, x));
+    if (!matches.length) { plan.add.push(inc); return; }
+    if (matches.length > 1) plan.multi++;
+    let anyUpdate = false;
+    matches.forEach(x => {
+      const diffs = isAims ? _aimsUpdateDiffs(x, inc) : [];
+      if (!diffs.length) {
+        if (isAims && !_isFstdEntry(x)) plan.same.push({ entry: x, inc, lockOnly: true });
+        return;
+      }
+      if (_isSignedEntry(x)) {
+        // Allekirjoitettu: ei muuteta. PIC lukitaan silti jos nimi täsmää.
+        plan.signedDiff.push({ entry: x, inc, diffs });
+        return;
+      }
+      plan.update.push({ entry: x, inc, diffs });
+      anyUpdate = true;
+    });
+    if (!anyUpdate && !plan.same.some(s => s.inc === inc) && !plan.signedDiff.some(s => s.inc === inc)) {
+      plan.same.push({ entry: matches[0], inc, lockOnly: false });
+    }
+  });
+  return plan;
+}
+window._planCsvMerge = _planCsvMerge;
+
+/* ==============================================================
+ * DUPLIKAATTIEN SIIVOUS
+ * ==============================================================
+ * Ryhmittelee saman lennon kirjaukset (_isSameLogbookFlight) ja
+ * säilyttää parhaan: allekirjoitettu > Skyplan (flightId) > AIMS > muu.
+ * Allekirjoitettuja ei koskaan poisteta (hash-ketju). Jos poistettava
+ * on AIMS-rivi ja säilytettävä on allekirjoittamaton, AIMS:n PIC ym.
+ * siirretään säilytettävään.
+ * ============================================================== */
+function _findDuplicateGroups(list) {
+  const n = list.length;
+  const parent = list.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const dayOf = (e) => {
+    const t = Date.parse(`${e.date}T00:00:00Z`);
+    return isFinite(t) ? t / 86400000 : null;
+  };
+  const idx = list.map((e, i) => ({ i, d: dayOf(e) })).filter(x => x.d != null).sort((a, b) => a.d - b.d);
+  for (let a = 0; a < idx.length; a++) {
+    for (let b = a + 1; b < idx.length && idx[b].d - idx[a].d <= 1; b++) {
+      const i = idx[a].i, j = idx[b].i;
+      if (find(i) === find(j)) continue;
+      if (_isDuplicatePair(list[i], list[j])) parent[find(j)] = find(i);
+    }
+  }
+  const groups = new Map();
+  for (let i = 0; i < n; i++) {
+    const r = find(i);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r).push(list[i]);
+  }
+  return [...groups.values()].filter(g => g.length > 1);
+}
+
+function _dupKeepScore(e) {
+  const src = e.skyplan?.source;
+  return (_isSignedEntry(e) ? 1000 : 0) +
+    (e.skyplan?.flightId ? 100 : 0) +
+    (src === 'aims-csv' ? 20 : 0) +
+    (src === 'csv-import' ? 10 : 0) +
+    (e.skyplan?.atd && /Z$|[+-]\d\d:?\d\d$/.test(e.skyplan.atd) ? 1 : 0);
+}
+
+function _planDuplicateCleanup(list) {
+  const groups = _findDuplicateGroups(list);
+  const plan = [];
+  groups.forEach(g => {
+    const sorted = [...g].sort((a, b) => _dupKeepScore(b) - _dupKeepScore(a));
+    const keep = sorted[0];
+    const remove = sorted.slice(1).filter(e => !_isSignedEntry(e));
+    const keptSigned = sorted.slice(1).filter(e => _isSignedEntry(e));
+    if (!remove.length) { plan.push({ keep, remove, keptSigned, diffs: [], skipped: true }); return; }
+    const aimsSrc = [keep, ...remove].find(e => e.skyplan?.source === 'aims-csv' && e !== keep);
+    const diffs = (aimsSrc && !_isSignedEntry(keep)) ? _aimsUpdateDiffs(keep, aimsSrc) : [];
+    plan.push({ keep, remove, keptSigned, diffs, aimsSrc, skipped: false });
+  });
+  return plan;
+}
+window._planDuplicateCleanup = _planDuplicateCleanup;
+
+async function cleanupLogbookDuplicates() {
+  const list = _lbReadAll();
+  const plan = _planDuplicateCleanup(list).filter(p => !p.skipped);
+  const removeCount = plan.reduce((s, p) => s + p.remove.length, 0);
+
+  if (!plan.length) {
+    if (typeof showToast === 'function') showToast('Duplikaatteja ei löytynyt.', 'success', 4000);
+    return { groups: 0, removed: 0 };
+  }
+
+  const srcLabel = (e) => e.skyplan?.flightId ? 'Skyplan'
+    : e.skyplan?.source === 'aims-csv' ? 'AIMS'
+    : e.skyplan?.source === 'csv-import' ? 'CSV' : 'käsin';
+  const rows = plan.map(p => `
+    <div style="font-size:11.5px; padding:5px 0; border-top:1px solid var(--border);">
+      <span style="color:var(--text);">${_esc(_fmtFlightLabel(p.keep))}</span>
+      ${_isSignedEntry(p.keep) ? ' ✍️' : ''}<br>
+      Säilytä: ${_esc(srcLabel(p.keep))} ${_esc(p.keep.departure?.time || '')}
+      · Poista: ${p.remove.map(r => `${_esc(srcLabel(r))} ${_esc(r.departure?.time || '')}`).join(', ')}
+      ${p.diffs.length ? `<br>${p.diffs.map(d => `${_esc(d.label)}: <s>${_esc(d.old || '–')}</s> → <b style="color:var(--accent);">${_esc(d.new)}</b>`).join(' · ')}` : ''}
+    </div>`).join('');
+
+  console.log('[Dedupe] Duplikaattiryhmät:');
+  plan.forEach(p => console.log('  ' + _fmtFlightLabel(p.keep) + ` | säilytä ${srcLabel(p.keep)} ${p.keep.departure?.time}` +
+    ` | poista ${p.remove.map(r => srcLabel(r) + ' ' + (r.departure?.time || '')).join(', ')}` +
+    (p.diffs.length ? ' | ' + p.diffs.map(d => `${d.label} → ${d.new}`).join(', ') : '')));
+
+  const ok = await createModal({
+    title: 'Siivoa duplikaatit',
+    icon: '🧹',
+    bodyHTML: `
+      <div style="font-size:13px; color:var(--dim); line-height:1.6; text-align:left;">
+        <p style="color:var(--text); font-size:15px; font-weight:700; margin-bottom:8px;">
+          ${plan.length} lentoa löytyi useaan kertaan
+        </p>
+        <p style="margin-bottom:8px;">Poistetaan ${removeCount} ylimääräistä kirjausta. Allekirjoitettuja ei poisteta.
+          AIMS-rivin PIC siirretään säilytettävään kirjaukseen. Varmuuskopio otetaan ennen muutosta.</p>
+        <div style="max-height:min(45vh, 320px); overflow-y:auto;">${rows}</div>
+      </div>`,
+    confirmText: `Poista ${removeCount}`,
+    cancelText: 'Peruuta',
+    maxWidth: '560px'
+  });
+  if (!ok) return { groups: plan.length, removed: 0, cancelled: true };
+
+  try {
+    localStorage.setItem('easa_logbook_backup_before_dedupe',
+      JSON.stringify({ at: new Date().toISOString(), entries: list }));
+  } catch (e) {}
+
+  const removeIds = new Set();
+  plan.forEach(p => {
+    p.remove.forEach(r => removeIds.add(r.id));
+    if (p.diffs.length) _applyAimsDiffs(p.keep, p.diffs);
+    else if (p.aimsSrc && _picNameKey(p.keep.picName) === _picNameKey(p.aimsSrc.picName)) _markPicFromAims(p.keep);
+  });
+  const next = list.filter(e => !removeIds.has(e.id));
+  const res = (typeof dbReplaceAllSafe === 'function' && window.dbReplaceAllSafe)
+    ? await dbReplaceAllSafe(next, { force: true })
+    : await _lbWriteAll(next);
+  if (res === false) return { groups: plan.length, removed: 0, cancelled: true };
+
+  if (typeof renderLogbookTable === 'function') renderLogbookTable();
+  if (typeof renderChainStatusBadge === 'function') renderChainStatusBadge();
+  if (typeof showToast === 'function') {
+    showToast(`Poistettu ${removeIds.size} duplikaattia (${plan.length} lentoa).`, 'success', 6000);
+  }
+  return { groups: plan.length, removed: removeIds.size };
+}
+window.cleanupLogbookDuplicates = cleanupLogbookDuplicates;
+
+function _fmtFlightLabel(e) {
+  const fn = e.skyplan?.flightNumber ? `${e.skyplan.flightNumber} · ` : '';
+  return `${fn}${e.date || ''} ${e.departure?.place || '?'}→${e.arrival?.place || '?'}`;
 }
 window._isSameLogbookFlight = _isSameLogbookFlight;
 
@@ -3829,7 +4182,43 @@ async function importLogbookFromCSV() {
 
         const existingList = getLogbookEntries();
         const existing = existingList.length;
-        const dupCount = entries.filter(e => existingList.some(x => _isSameLogbookFlight(e, x))).length;
+        const plan = _planCsvMerge(entries, existingList, isAims);
+        const dupCount = entries.length - plan.add.length;
+        const picChanges = plan.update.filter(u => u.diffs.some(d => d.field === 'picName'));
+        const updListHTML = plan.update.slice(0, 12).map(u => `
+          <div style="font-size:11.5px; padding:4px 0; border-top:1px solid var(--border);">
+            <span style="color:var(--text);">${_esc(_fmtFlightLabel(u.entry))}</span><br>
+            ${u.diffs.map(d => `${_esc(d.label)}: <s>${_esc(d.old || '–')}</s> → <b style="color:var(--accent);">${_esc(d.new)}</b>`).join(' · ')}
+          </div>`).join('') + (plan.update.length > 12
+            ? `<div style="font-size:11.5px; padding-top:4px;">… ja ${plan.update.length - 12} muuta (lista konsolissa)</div>` : '');
+        if (plan.update.length) {
+          console.log('[CSV Import] Päivitettävät kirjaukset:');
+          plan.update.forEach(u => console.log('  ' + _fmtFlightLabel(u.entry) + ': ' +
+            u.diffs.map(d => `${d.label} "${d.old}" → "${d.new}"`).join(', ')));
+        }
+        const updateBoxHTML = isAims && (plan.update.length || plan.signedDiff.length) ? `
+          <div style="margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--input); border:1px solid var(--border);">
+            ${plan.update.length ? `
+            <label style="display:flex; gap:10px; align-items:flex-start; cursor:pointer;">
+              <input type="checkbox" id="csv-aims-update" checked style="margin-top:3px;">
+              <span>
+                <strong style="color:var(--text);">Päivitä olemassa olevat lennot AIMS-tiedoilla</strong><br>
+                <span style="font-size:11.5px;">${plan.update.length} lentoa
+                  (${picChanges.length} PIC-korjausta). PIC lukitaan, jottei Skyplan-synkka vaihda sitä takaisin.</span>
+              </span>
+            </label>
+            <div style="max-height:180px; overflow-y:auto; margin-top:8px;">${updListHTML}</div>` : ''}
+            ${plan.signedDiff.length ? `
+              <p style="font-size:11.5px; color:var(--warning); margin-top:8px;">
+                ⚠ ${plan.signedDiff.length} allekirjoitettua lentoa poikkeaa AIMS:sta, mutta niitä ei muuteta
+                (sinetti katkeaisi). Lista konsolissa.
+              </p>` : ''}
+          </div>` : '';
+        if (plan.signedDiff.length) {
+          console.log('[CSV Import] Allekirjoitetut, poikkeavat (ei muuteta):');
+          plan.signedDiff.forEach(u => console.log('  ' + _fmtFlightLabel(u.entry) + ': ' +
+            u.diffs.map(d => `${d.label} "${d.old}" → "${d.new}"`).join(', ')));
+        }
         const bodyHTML = `
           <div style="font-size:13px; color:var(--dim); line-height:1.6;">
             <p style="color:var(--text); font-size:15px; font-weight:700; margin-bottom:12px;">
@@ -3842,8 +4231,12 @@ async function importLogbookFromCSV() {
             ` : ''}
             <div class="kv"><span>Nykyinen lokikirja</span><span>${existing} kirjausta</span></div>
             <div class="kv"><span>Tuotavat rivit</span><span>${entries.length} kirjausta</span></div>
-            <div class="kv"><span>Jo lokikirjassa (ohitetaan)</span><span>${dupCount} kirjausta</span></div>
-            <div class="kv"><span>Uusia lisätään</span><span>${entries.length - dupCount} kirjausta</span></div>
+            <div class="kv"><span>Jo lokikirjassa</span><span>${dupCount} kirjausta</span></div>
+            <div class="kv"><span>Uusia lisätään</span><span>${plan.add.length} kirjausta</span></div>
+            ${plan.multi ? `<p style="font-size:11.5px; color:var(--warning); margin-top:8px;">
+              ⚠ ${plan.multi} lentoa on lokikirjassa jo useampaan kertaan. Siivoa ne:
+              Toiminnot → Korjaukset → Siivoa duplikaatit.</p>` : ''}
+            ${updateBoxHTML}
             ${isAims ? '<p style="font-size:11.5px; margin-top:10px;">AIMS eCrew -raportti: kentät muunnettu ICAO-koodeiksi, ajat UTC. Yöaika laskettu block-ajoista.</p>' : ''}
           </div>
         `;
@@ -3858,7 +4251,10 @@ async function importLogbookFromCSV() {
             confirmText: 'Yhdistä',
             cancelText: 'Korvaa kaikki',
             maxWidth: '520px',
-            onConfirm: () => finish('merge'),
+            onConfirm: () => {
+              const chk = document.getElementById('csv-aims-update');
+              finish(chk && chk.checked ? 'merge-update' : 'merge');
+            },
             onCancel: () => finish('replace')
           });
           setTimeout(() => {
@@ -3886,16 +4282,32 @@ async function importLogbookFromCSV() {
         } else {
           // KORJAUS: älykäs duplikaattitunnistus (Skyplan-tuonnit, IATA/ICAO,
           // ±45 min aikaero, rekisteri) — ennen vain täsmälleen sama merkkijono
+          // + AIMS-päivitys: olemassa olevat lennot korjataan (PIC ym.)
           const list = _lbReadAll();
-          let added = 0, dupes = 0;
-          entries.forEach(e => {
-            if (list.some(x => _isSameLogbookFlight(e, x))) { dupes++; return; }
-            list.push(e);
-            added++;
-          });
+          const byId = new Map(list.map(x => [x.id, x]));
+          let updated = 0;
+          if (proceed === 'merge-update') {
+            plan.update.forEach(u => {
+              const x = byId.get(u.entry.id);
+              if (!x || _isSignedEntry(x)) return;
+              _applyAimsDiffs(x, u.diffs);
+              updated++;
+            });
+          }
+          if (isAims) {
+            // PIC täsmää AIMS:n kanssa → lukitaan (myös allekirjoitetut; ei hash-kenttä)
+            [...plan.same, ...plan.signedDiff].forEach(s => {
+              const x = byId.get(s.entry.id);
+              if (x && !_isFstdEntry(x) && s.inc.picName &&
+                  _picNameKey(x.picName) === _picNameKey(s.inc.picName)) _markPicFromAims(x);
+            });
+          }
+          plan.add.forEach(e => list.push(e));
           await _lbWriteAll(list);
+          const added = plan.add.length, dupes = entries.length - added;
           if (typeof showToast === 'function') {
-            showToast(`Lisätty ${added} uutta (${dupes} duplikaattia ohitettu).`, 'success', 5000);
+            showToast(`Lisätty ${added} uutta, päivitetty ${updated}` +
+              ` (${Math.max(0, dupes - updated)} jo ajan tasalla).`, 'success', 6000);
           }
         }
 
@@ -4216,7 +4628,13 @@ function _compareLogbookEntryWithLog(entry, log) {
 
   const crew = (typeof parseCrewFromJourneyLog === 'function')
     ? parseCrewFromJourneyLog(log) : null;
-  if (crew?.pic?.name) check('PIC', entry.picName, crew.pic.name, 'picName');
+  // KORJAUS: älä vaihda PIC:iä, jos se on vahvistettu AIMS:sta, tai jos
+  // miehistössä on useita kapteeneja ja nykyinen PIC on yksi heistä
+  // (ennen synkka vaihtoi aina listan ensimmäiseen kapteeniin).
+  const picLocked = entry.skyplan?.picSource === 'aims' || (
+    !crew?.picConfirmed && (crew?.pics || []).length > 1 &&
+    (crew.pics || []).some(p => _picNameKey(p.name) === _picNameKey(entry.picName)));
+  if (crew?.pic?.name && !picLocked) check('PIC', entry.picName, crew.pic.name, 'picName');
 
   const raw = log.raw || {};
   const fo = raw.FlightOps || {};

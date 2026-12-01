@@ -147,11 +147,25 @@ function parseCrewFromJourneyLog(log) {
     const role = String(c.position || '').toUpperCase();
     const name = [c.firstName, c.lastName].filter(Boolean).join(' ') || '';
     const item = { ...c, name };
+    if (isPic(role)) (out.pics = out.pics || []).push(item);
     if (isPic(role) && !out.pic) out.pic = item;
     else if (isFo(role) && !out.fo) out.fo = item;
     else if (isIfs(role) && !out.ifs) out.ifs = item;
-    else out.cabin.push(item);
+    else if (!isPic(role)) out.cabin.push(item);
   });
+
+  // Useampi kapteeni: käytä Skyplanin päällikkökenttää jos sellainen on
+  out.pics = out.pics || [];
+  out.picConfirmed = out.pics.length <= 1;
+  const cmdId = typeof window._commanderStaffIdFromRaw === 'function'
+    ? window._commanderStaffIdFromRaw(log.raw) : null;
+  if (cmdId) {
+    const c = log.crewDuty.find(x => String(x.staffId) === cmdId);
+    if (c) {
+      out.pic = { ...c, name: [c.firstName, c.lastName].filter(Boolean).join(' ') };
+      out.picConfirmed = true;
+    }
+  }
 
   return out;
 }
